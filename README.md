@@ -72,7 +72,7 @@ Sve stane u jedan ESP8266 i otvara se u browseru telefona.
 
 ### Uređaj
 - **Istorija na flešu** (LittleFS) do 400 poruka, preživi restart, "učitaj starije", **izvoz u `.txt`**
-- **Admin PIN** u web UI: obriši chat, panic wipe, restart, promjena PIN-a
+- **Admin PIN** u web UI: obriši chat, panic wipe, restart, promjena PIN-a i **promjena WiFi (AP) šifre**
 - **OTA update preko WiFi-a** (upload `.bin` sa telefona)
 - **Noćni (crveni) režim**, pretraga poruka, kopiranje lokacije
 - **LED signalizacija** (poruka / prozivka / SOS) i **battery monitor** (opciono, `A0`)
@@ -124,7 +124,7 @@ U `src/main.cpp`:
 
 | Postavka | Default | Opis |
 |---|---|---|
-| `AP_SSID` / `AP_PASS` | `mShaNET` / `mShaN3T2026` | WiFi mreža (`""` = otvoren AP) |
+| `AP_SSID` / `AP_PASS` | `mShaNET` / `mShaN3T2026` | WiFi mreža (`""` = otvoren AP); šifra se mijenja i u Admin panelu |
 | `AP_CHANNEL` | `1` | kanal AP-a |
 | `AP_MAX_CLIENTS` | `6` | max spojenih uređaja |
 | `HTTP_PORT` / `WS_PORT` | `80` / `81` | HTTP UI / WebSocket |
@@ -133,7 +133,9 @@ U `src/main.cpp`:
 | `DEFAULT_ADMIN_PIN` | `1234` | samo prvi put; čuva se u `/config.dat` |
 | `BATTERY_ENABLED` | `false` | uključi uz razdjelnik na `A0` |
 
-Podaci na LittleFS: `/chat.dat` (poruke), `/status.dat`, `/wp.dat`, `/config.dat` (PIN).
+Podaci na LittleFS: `/chat.dat` (poruke), `/status.dat`, `/wp.dat`, `/config.dat` (PIN + AP šifra).
+
+> Admin može promijeniti AP šifru iz web UI-a (⋯ Više → Admin → *Promijeni AP*). Sve uređaje to odspaja; spoji ih ponovo sa novom šifrom. Ako se šifra zaboravi, obriši `/config.dat` na LittleFS-u (npr. `pio run -t erase` pa ponovni upload) — sam reflash aplikacije ne resetuje sačuvanu šifru.
 
 ## WebSocket protokol (JSON)
 

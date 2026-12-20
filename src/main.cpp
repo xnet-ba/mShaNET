@@ -31,11 +31,13 @@ static const uint8_t  ROOM_COUNT = 3;
 static const char* ROOM_IDS[ROOM_COUNT]    = {"opsti", "teren", "hitno"};
 static const char* ROOM_LABELS[ROOM_COUNT] = {"Opšti", "Teren", "Hitno"};
 
-static const uint32_t STORE_MAGIC  = 0x4D534833UL; // "MSH3"
-static const uint32_t STATUS_MAGIC = 0x53544154UL; // "STAT"
-static const uint32_t WP_MAGIC     = 0x57504E54UL; // "WPNT"
-static const uint32_t CONFIG_MAGIC = 0x43464731UL; // "CFG1"
-static const uint8_t  PIN_MAX      = 8;
+static const uint32_t STORE_MAGIC     = 0x4D534833UL; // "MSH3"
+static const uint32_t STATUS_MAGIC    = 0x53544154UL; // "STAT"
+static const uint32_t WP_MAGIC        = 0x57504E54UL; // "WPNT"
+static const uint32_t CONFIG_MAGIC    = 0x43464731UL; // "CFG1" (stari format: samo PIN)
+static const uint32_t CONFIG_MAGIC_V2 = 0x43464732UL; // "CFG2" (PIN + AP šifra)
+static const uint8_t  PIN_MAX         = 8;
+static const uint8_t  AP_PASS_MAX     = 32;
 static const char*    DEFAULT_ADMIN_PIN = "1234";
 static const uint32_t SAVE_IDLE_MS = 15000UL;
 static const uint32_t STALE_MS     = 90000UL;
@@ -110,6 +112,12 @@ struct StoreRec {
 };
 
 struct AdminConfig {
+  uint32_t magic;
+  char     pin[PIN_MAX + 2];
+  char     apPass[AP_PASS_MAX + 2];
+};
+
+struct AdminConfigLegacy { // v1 format na flešu (samo PIN)
   uint32_t magic;
   char     pin[PIN_MAX + 2];
 };
@@ -212,6 +220,8 @@ static uint8_t  rollCount = 0;
 static uint32_t ledPulseUntil = 0;
 
 static AdminConfig adminCfg;
+static char apPassword[AP_PASS_MAX + 2]; // aktivna AP šifra (default AP_PASS, mijenja admin)
+static uint32_t apApplyAt = 0;           // odgođena primjena nove AP šifre
 static bool otaAuthorized = false;
 static bool otaFailed = false;
 static bool otaOk = false;
@@ -477,23 +487,57 @@ static void broadcastDoc(JsonDocument& doc);
 static void sendBoard(int onlyNum);
 static void sendWaypoints(int onlyNum);
 static void sendError(uint8_t num, const char* msg);
+static void saveConfig();
 static void loadConfig() {
   memset(&adminCfg, 0, sizeof(adminCfg));
+  bool needSave = false;
+
   File f = LittleFS.open("/config.dat", "r");
   if (f) {
-    if (f.read((uint8_t*)&adminCfg, sizeof(adminCfg)) != (int)sizeof(adminCfg) || adminCfg.magic != CONFIG_MAGIC) {
-      memset(&adminCfg, 0, sizeof(adminCfg));
+    size_t sz = f.size();
+    if (sz == sizeof(AdminConfig)) {
+      if (f.read((uint8_t*)&adminCfg, sizeof(adminCfg)) != (int)sizeof(adminCfg) || adminCfg.magic != CONFIG_MAGIC_V2) {
+        memset(&adminCfg, 0, sizeof(adminCfg));
+        needSave = true;
+      }
+    } else if (sz == sizeof(AdminConfigLegacy)) {
+      // migracija sa starog formata (samo PIN)
+      AdminConfigLegacy old;
+      if (f.read((uint8_t*)&old, sizeof(old)) == (int)sizeof(old) && old.magic == CONFIG_MAGIC) {
+        adminCfg.magic = CONFIG_MAGIC_V2;
+        memcpy(adminCfg.pin, old.pin, sizeof(adminCfg.pin));
+        strncpy(adminCfg.apPass, AP_PASS, sizeof(adminCfg.apPass) - 1);
+        Serial.println(F("[FS] config migriran na v2 (PIN + AP šifra)"));
+      }
+      needSave = true;
+    } else {
+      needSave = true;
     }
     f.close();
+  } else {
+    needSave = true;
   }
+
   adminCfg.pin[sizeof(adminCfg.pin) - 1] = 0;
-  if (adminCfg.magic != CONFIG_MAGIC || strlen(adminCfg.pin) < 4 || strlen(adminCfg.pin) > PIN_MAX) {
+  adminCfg.apPass[sizeof(adminCfg.apPass) - 1] = 0;
+  if (adminCfg.magic != CONFIG_MAGIC_V2 || strlen(adminCfg.pin) < 4 || strlen(adminCfg.pin) > PIN_MAX) {
     memset(&adminCfg, 0, sizeof(adminCfg));
-    adminCfg.magic = CONFIG_MAGIC;
+    adminCfg.magic = CONFIG_MAGIC_V2;
     strncpy(adminCfg.pin, DEFAULT_ADMIN_PIN, sizeof(adminCfg.pin) - 1);
-    File w = LittleFS.open("/config.dat", "w");
-    if (w) { w.write((const uint8_t*)&adminCfg, sizeof(adminCfg)); w.close(); }
+    strncpy(adminCfg.apPass, AP_PASS, sizeof(adminCfg.apPass) - 1);
+    needSave = true;
   }
+  size_t pl = strlen(adminCfg.apPass);
+  if (pl < 8 || pl > AP_PASS_MAX) {
+    // prazna/neispravna -> vrati default (ili otvoren AP ako je AP_PASS kratak)
+    memset(adminCfg.apPass, 0, sizeof(adminCfg.apPass));
+    strncpy(adminCfg.apPass, AP_PASS, sizeof(adminCfg.apPass) - 1);
+    needSave = true;
+  }
+  memset(apPassword, 0, sizeof(apPassword));
+  strncpy(apPassword, adminCfg.apPass, sizeof(apPassword) - 1);
+
+  if (needSave) saveConfig();
 }
 
 static void saveConfig() {
@@ -993,6 +1037,22 @@ static void handleAdminCmd(uint8_t num, JsonObjectConst src) {
     sendAdmin(num, true, "Restartujem uređaj...");
     Serial.println(F("[ADMIN] restart"));
     otaRebootAt = millis() + 600UL;
+  } else if (strcmp(cmd, "setap") == 0) {
+    const char* np = src["pass"] | "";
+    size_t l = strlen(np);
+    if (l < 8 || l > AP_PASS_MAX) { sendAdmin(num, false, "AP šifra mora imati 8–32 znaka"); return; }
+    for (size_t i = 0; i < l; i++) {
+      unsigned char c = (unsigned char)np[i];
+      if (c < 0x20 || c > 0x7E) { sendAdmin(num, false, "AP šifra: samo ASCII znakovi bez razmaka"); return; }
+    }
+    memset(adminCfg.apPass, 0, sizeof(adminCfg.apPass));
+    strncpy(adminCfg.apPass, np, sizeof(adminCfg.apPass) - 1);
+    saveConfig();
+    memset(apPassword, 0, sizeof(apPassword));
+    strncpy(apPassword, adminCfg.apPass, sizeof(apPassword) - 1);
+    apApplyAt = millis() + 1500UL; // prvo stigne odgovor klijentu
+    sendAdmin(num, true, "AP šifra promijenjena. Uređaj mijenja mrežu za ~2s — spoji se ponovo sa novom šifrom.");
+    Serial.printf("[ADMIN] AP šifra promijenjena (len=%u)\n", (unsigned)l);
   } else if (strcmp(cmd, "setpin") == 0) {
     const char* np = src["pin"] | "";
     size_t l = strlen(np);
@@ -1645,6 +1705,11 @@ body.has-ctx main.wrap{padding-bottom:calc(196px + env(safe-area-inset-bottom))}
           <input id="adminNewPin" type="password" inputmode="numeric" maxlength="8" placeholder="Novi PIN (4–8 cifara)" autocomplete="off" style="flex:1;min-width:0;height:40px;padding:0 12px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--txt);outline:none;font-size:14px">
           <button id="adminSetPin" class="btn small ghost" type="button">Promijeni PIN</button>
         </div>
+        <div class="field" style="margin-top:7px">
+          <input id="adminNewAp" type="password" maxlength="32" placeholder="Nova WiFi (AP) šifra, 8–32" autocomplete="new-password" style="flex:1;min-width:0;height:40px;padding:0 12px;border-radius:11px;background:var(--panel2);border:1px solid var(--line);color:var(--txt);outline:none;font-size:14px">
+          <button id="adminSetAp" class="btn small ghost" type="button">Promijeni AP</button>
+        </div>
+        <div class="hint" style="margin-top:6px">Promjena AP šifre odspaja sve uređaje — spoji ih ponovo sa novom šifrom.</div>
       </div>
       <h3>OTA update firmware-a</h3>
       <form id="otaForm" method="POST" action="/update" enctype="multipart/form-data">
@@ -1690,7 +1755,7 @@ const el={
   usersBtn:$('usersBtn'),usersCount:$('usersCount'),boardBtn:$('boardBtn'),wpBtn:$('wpBtn'),rollBtn:$('rollBtn'),searchBtn:$('searchBtn'),moreBtn:$('moreBtn'),
   myStatusBtn:$('myStatusBtn'),battChip:$('battChip'),alerts:$('alerts'),navBar:$('navBar'),searchBar:$('searchBar'),searchInput:$('searchInput'),searchClear:$('searchClear'),
   dmStrip:$('dmStrip'),dmStripText:$('dmStripText'),dmStripClear:$('dmStripClear'),replyStrip:$('replyStrip'),replyStripText:$('replyStripText'),replyStripClear:$('replyStripClear'),
-  adminLock:$('adminLock'),adminPin:$('adminPin'),adminAuth:$('adminAuth'),adminPanel:$('adminPanel'),adminClear:$('adminClear'),adminPanic:$('adminPanic'),adminRestart:$('adminRestart'),adminNewPin:$('adminNewPin'),adminSetPin:$('adminSetPin'),
+  adminLock:$('adminLock'),adminPin:$('adminPin'),adminAuth:$('adminAuth'),adminPanel:$('adminPanel'),adminClear:$('adminClear'),adminPanic:$('adminPanic'),adminRestart:$('adminRestart'),adminNewPin:$('adminNewPin'),adminSetPin:$('adminSetPin'),adminNewAp:$('adminNewAp'),adminSetAp:$('adminSetAp'),
   otaForm:$('otaForm'),otaPin:$('otaPin'),otaFile:$('otaFile'),otaBtn:$('otaBtn'),
   nickChip:$('nickChip'),nickLabel:$('nickLabel'),
   usersModal:$('usersModal'),usersList:$('usersList'),usersCount2:$('usersCount2'),
@@ -2512,6 +2577,13 @@ el.adminSetPin.addEventListener('click',function(){
   if(!/^\d{4,8}$/.test(np)){toast('PIN: 4–8 cifara','err');return;}
   if(send({type:'admin_cmd',cmd:'setpin',pin:np})){adminPinVal=np;el.adminNewPin.value='';}
 });
+el.adminSetAp.addEventListener('click',function(){
+  if(!adminUnlocked)return;
+  const np=el.adminNewAp.value;
+  if(np.length<8||np.length>32){toast('AP šifra: 8–32 znaka','err');return;}
+  if(!confirm('Promijeniti WiFi (AP) šifru na novu?\n\nSvi uređaji se odspajaju i moraju se ponovo spojiti sa novom šifrom.'))return;
+  if(send({type:'admin_cmd',cmd:'setap',pass:np})){el.adminNewAp.value='';toast('AP šifra mijenja se za ~2s...');}
+});
 el.otaForm.addEventListener('submit',function(e){
   if(!adminUnlocked||!adminPinVal){e.preventDefault();toast('Prvo otključaj admin PIN','err');return;}
   if(!el.otaFile.files||!el.otaFile.files.length){e.preventDefault();toast('Izaberi firmware .bin fajl','err');return;}
@@ -2669,8 +2741,8 @@ void setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  bool apOk = (strlen(AP_PASS) >= 8)
-    ? WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, AP_MAX_CLIENTS)
+  bool apOk = (strlen(apPassword) >= 8)
+    ? WiFi.softAP(AP_SSID, apPassword, AP_CHANNEL, 0, AP_MAX_CLIENTS)
     : WiFi.softAP(AP_SSID, nullptr, AP_CHANNEL, 0, AP_MAX_CLIENTS);
   delay(100);
   Serial.printf("[WIFI] AP %s -> %s (ok=%d, heap=%u)\n", AP_SSID, WiFi.softAPIP().toString().c_str(), (int)apOk, ESP.getFreeHeap());
@@ -2721,6 +2793,13 @@ void loop() {
 
   // odloženi upis poruka
   if (storeDirty && (now - storeDirtyAt) > SAVE_IDLE_MS) saveStore();
+
+  // odgođena primjena nove AP šifre
+  if (apApplyAt && (int32_t)(now - apApplyAt) >= 0) {
+    apApplyAt = 0;
+    Serial.println(F("[WIFI] primjenjujem novu AP šifru"));
+    WiFi.softAP(AP_SSID, (strlen(apPassword) >= 8) ? apPassword : nullptr, AP_CHANNEL, 0, AP_MAX_CLIENTS);
+  }
 
   // restart (admin ili nakon OTA)
   if (otaRebootAt && (int32_t)(now - otaRebootAt) >= 0) {
